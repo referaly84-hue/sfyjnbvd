@@ -1941,6 +1941,7 @@ function diagnoseAdError(params: {
   reasonCode?: string;
   blockKey?: string;
   blockId?: string;
+  tgId?: string;
   detail: string;
   durationMs?: number;
   minWatchMs?: number;
@@ -1952,23 +1953,32 @@ function diagnoseAdError(params: {
   const raw = String(params.detail || '').trim();
   const low = raw.toLowerCase();
   const rc = String(params.reasonCode || '').trim().toLowerCase();
+  const hasTgId = Boolean(String(params.tgId || '').replace(/[^0-9]/g, ''));
   const secStr = params.durationMs !== undefined ? `${(params.durationMs / 1000).toFixed(1)} сек` : '';
 
   let category: AdErrorCategory | undefined = params.category;
 
   if (!category) {
+    const isExplicitOutsideTg =
+      rc === 'outside_telegram' ||
+      /unable to retrieve launch parameters|open your app in telegram|nouserdata|открыт вне telegram|только внутри telegram|нет initdata|не передаёт параметры запуска|для строгой s2s-проверки.*откройте игру внутри telegram/i.test(low) ||
+      (!hasTgId && /outside telegram|initdata|вне telegram|откройте игру.*telegram/i.test(low));
+    const isSdkBlocked =
+      rc === 'sdk_error' ||
+      /блокировщик|adblock|adsgram\.init|не загружен|<adsgram-task>|sdk_error|wrong prefix|is not active|is not found|url.*not equal|ontoolongsession|сессия устарела|onnonstopshow|failed to fetch|networkerror/i.test(low);
+
     if (rc === 'no_click' || /клик.*не зафиксирован|без клика|без обязательного клика|необходимо кликнуть/i.test(low)) {
       category = 'no_click';
     } else if (rc === 'fast_return' || /слишком быстро|too_fast|onfastreturn/i.test(low)) {
       category = 'too_fast';
-    } else if (/outside telegram|initdata|вне telegram|telegram mini app|launch parameters|open your app in telegram|откройте игру.*telegram/i.test(low)) {
+    } else if (isSdkBlocked && rc !== 'outside_telegram') {
+      category = 'sdk_blocked';
+    } else if (isExplicitOutsideTg) {
       category = 'outside_telegram';
     } else if (rc === 'no_ad' || /no ads|bannernotfound|onbannernotfound|нет активных кампаний|не подобрана для показа|не найдено/i.test(low)) {
       category = 'no_ad';
     } else if (/s2s|reward url|reward callback/i.test(low)) {
       category = 's2s_fail';
-    } else if (/блокировщик|adblock|adsgram\.init|не загружен|<adsgram-task>|sdk_error|wrong prefix|is not active|is not found|url.*not equal|ontoolongsession|сессия устарела|onnonstopshow/i.test(low)) {
-      category = 'sdk_blocked';
     } else if (rc === 'skip' || rc === 'cancel' || /пропущ|skip|закрыл|закрыто|отменён|отменен|не была досмотрена|не завершён|не завершен|promise show\(\) отклонился/i.test(low)) {
       category = 'skip_cancel';
     } else if (/перерыв|подождите ещё|cooldown|несколько секунд/i.test(low)) {
@@ -2030,8 +2040,8 @@ function diagnoseAdError(params: {
           userMistake = 'Сессия Telegram Mini App у игрока открыта слишком давно, и Adsgram её отклонил.';
           howToFix = 'Полностью закрыть и заново открыть Telegram Mini App.';
         } else {
-          userMistake = `Сработал блокировщик рекламы, VPN/DNS-фильтр или ошибка скрипта Adsgram (${raw}).`;
-          howToFix = 'Отключить AdBlock / VPN / блокирующий DNS (AdGuard) и перезапустить приложение.';
+          userMistake = `Не загрузился или оборвался скрипт/запрос Adsgram (${raw}). Причина: блокировщик/Private DNS (AdGuard), VPN или сетевая фильтрация домена adsgram.ai у провайдера.`;
+          howToFix = 'Проверить доступность sad.adsgram.ai / api.adsgram.ai, отключить AdBlock/VPN/AdGuard DNS и перезапустить Mini App.';
         }
         break;
       case 'session_proof':
@@ -2097,7 +2107,7 @@ function recordAdFailure(
     credit: 'Начисление награды',
   };
 
-  const diag = diagnoseAdError(params);
+  const diag = diagnoseAdError({ ...params, tgId });
   const item: AdErrorLogItem = {
     id: 'aderr_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 6),
     ts: now,
@@ -4975,7 +4985,59 @@ export function registerAdsAndPredictionsRoutes(app: Express, ctx: AdServerConte
     });
   });
 
-  // ─── Adsgram Config & Ad Session Lifecycle ────────────────────────────────────
+  // ─── Adsgram SDK Fallback Proxy & Config ─────────────────────────────────────
+  let cachedAdsgramSdkJs = '';
+  let cachedAdsgramSdkAt = 0;
+  let adsgramSdkFetchInFlight: Promise<string> | null = null;
+  const ADSGRAM_SDK_TTL_MS = 30 * 60 * 1000;
+
+  async function getCachedAdsgramSdk(): Promise<string> {
+    const now = Date.now();
+    if (cachedAdsgramSdkJs && now - cachedAdsgramSdkAt < ADSGRAM_SDK_TTL_MS) {
+      return cachedAdsgramSdkJs;
+    }
+    if (!adsgramSdkFetchInFlight) {
+      adsgramSdkFetchInFlight = (async () => {
+        try {
+          const resp = await fetch('https://sad.adsgram.ai/js/sad.min.js', {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (compatible; VirtRPL-Adsgram-Proxy/1.0)',
+              Accept: 'application/javascript, text/javascript, */*',
+            },
+            signal: AbortSignal.timeout(10000),
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const text = await resp.text();
+          if (text && text.length > 10000 && text.includes('Adsgram')) {
+            cachedAdsgramSdkJs = text;
+            cachedAdsgramSdkAt = Date.now();
+          }
+          return cachedAdsgramSdkJs;
+        } catch (err) {
+          if (cachedAdsgramSdkJs) return cachedAdsgramSdkJs;
+          throw err;
+        } finally {
+          adsgramSdkFetchInFlight = null;
+        }
+      })();
+    }
+    return adsgramSdkFetchInFlight;
+  }
+
+  app.get('/api/ads/sdk.js', async (_req, res) => {
+    try {
+      const code = await getCachedAdsgramSdk();
+      if (!code) {
+        return res.status(502).type('application/javascript').send('// Adsgram SDK upstream unavailable');
+      }
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=600');
+      res.send(code);
+    } catch {
+      res.status(502).type('application/javascript').send('// Failed to fetch Adsgram SDK');
+    }
+  });
+
   app.get('/api/ads/config', (req, res) => {
     const db = ctx.getDb();
     const blocks = getAdsgramBlocks(db);

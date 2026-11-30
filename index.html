@@ -8,8 +8,29 @@
 <meta property="og:title" content="Вирт РПЛ и Кубок России — Симулятор с Жеребьевкой" />
 <meta property="og:description" content="Интерактивный симулятор футбола с жеребьевкой, спонсорами Adsgram, прогнозами на тур, профилями владельцев и сборной России." />
 <meta property="og:type" content="website" />
-<script src="https://sad.adsgram.ai/js/sad.min.js" defer></script>
-<script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+  window.__ADSGRAM_SDK_STATE__ = 'loading';
+  window.__ADSGRAM_SDK_SRC__ = 'head';
+  window.__loadAdsgramFallback = function () {
+    if (window.__ADSGRAM_FALLBACK_STARTED__ || (window.Adsgram && typeof window.Adsgram.init === 'function')) return;
+    window.__ADSGRAM_FALLBACK_STARTED__ = true;
+    try {
+      var s = document.createElement('script');
+      s.src = '/api/ads/sdk.js';
+      s.async = true;
+      s.onload = function () {
+        window.__ADSGRAM_SDK_STATE__ = 'loaded';
+        window.__ADSGRAM_SDK_SRC__ = 'proxy';
+      };
+      s.onerror = function () {
+        window.__ADSGRAM_SDK_STATE__ = 'error_all';
+      };
+      document.head.appendChild(s);
+    } catch (e) {}
+  };
+</script>
+<script src="https://sad.adsgram.ai/js/sad.min.js" defer onload="window.__ADSGRAM_SDK_STATE__='loaded';window.__ADSGRAM_SDK_SRC__='cdn';" onerror="window.__ADSGRAM_SDK_STATE__='error';window.__loadAdsgramFallback();"></script>
 <script>
   window.addEventListener('DOMContentLoaded', function () {
     try {

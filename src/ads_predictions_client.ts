@@ -37,6 +37,10 @@ declare global {
     };
     Telegram?: any;
     __RPL_EXT__?: any;
+    __ADSGRAM_SDK_STATE__?: string;
+    __ADSGRAM_SDK_SRC__?: string;
+    __ADSGRAM_FALLBACK_STARTED__?: boolean;
+    __loadAdsgramFallback?: () => void;
   }
 }
 
@@ -1251,14 +1255,117 @@ function isRealConfiguredSdkBlockId(blockId: string): boolean {
   return /^\d+$/.test(v) || /^task-\d+$/i.test(v) || /^int-\d+$/i.test(v);
 }
 
-async function waitForAdsgramSdk(timeoutMs = 4500): Promise<boolean> {
-  if (typeof window.Adsgram?.init === 'function' || customElements?.get('adsgram-task')) return true;
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    await new Promise((r) => setTimeout(r, 120));
-    if (typeof window.Adsgram?.init === 'function' || customElements?.get('adsgram-task')) return true;
+function isAdsgramReady(requireTaskElement = false): boolean {
+  const hasInit = typeof window !== 'undefined' && typeof window.Adsgram?.init === 'function';
+  if (!requireTaskElement) return hasInit;
+  const hasTask = typeof customElements !== 'undefined' && Boolean(customElements.get('adsgram-task'));
+  return hasTask;
+}
+
+function loadScriptOnce(src: string, timeoutMs: number): Promise<{ ok: boolean; reason: string }> {
+  return new Promise((resolve) => {
+    if (typeof document === 'undefined') {
+      resolve({ ok: false, reason: 'no_document' });
+      return;
+    }
+    let settled = false;
+    const finish = (ok: boolean, reason: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok, reason });
+    };
+    const script = document.createElement('script');
+    script.src = src;
+    script.async = true;
+    script.onload = () => finish(true, 'loaded');
+    script.onerror = () => finish(false, 'network_or_blocked');
+    const timer = setTimeout(() => finish(false, 'timeout'), timeoutMs);
+    (document.head || document.documentElement).appendChild(script);
+  });
+}
+
+let adsgramLoadInFlight: Promise<{ ok: boolean; reason: string; source: string }> | null = null;
+
+async function ensureAdsgramSdkLoaded(
+  requireTaskElement = false
+): Promise<{ ok: boolean; reason: string; source: string }> {
+  if (isAdsgramReady(requireTaskElement)) {
+    return { ok: true, reason: 'ready', source: window.__ADSGRAM_SDK_SRC__ || 'head' };
   }
-  return typeof window.Adsgram?.init === 'function' || !!customElements?.get('adsgram-task');
+
+  if (adsgramLoadInFlight) {
+    const res = await adsgramLoadInFlight;
+    if (isAdsgramReady(requireTaskElement)) return res;
+  }
+
+  adsgramLoadInFlight = (async () => {
+    // 1. Wait briefly if initial <head> script or its fallback is still downloading
+    if (window.__ADSGRAM_SDK_STATE__ === 'loading' || (window.__ADSGRAM_FALLBACK_STARTED__ && window.__ADSGRAM_SDK_STATE__ === 'error')) {
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 2800) {
+        if (isAdsgramReady(requireTaskElement)) {
+          return { ok: true, reason: 'head_loaded', source: window.__ADSGRAM_SDK_SRC__ || 'head' };
+        }
+        const st = String(window.__ADSGRAM_SDK_STATE__ || '');
+        const fbStarted = Boolean(window.__ADSGRAM_FALLBACK_STARTED__);
+        if (st === 'error_all' || st === 'loaded' || (st === 'error' && !fbStarted)) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (isAdsgramReady(requireTaskElement)) {
+        return { ok: true, reason: 'head_loaded', source: window.__ADSGRAM_SDK_SRC__ || 'head' };
+      }
+    }
+
+    // 2. Retry direct official CDN once if <head> script stalled or hadn't errored
+    let cdnReason = window.__ADSGRAM_SDK_STATE__ === 'error' || window.__ADSGRAM_SDK_STATE__ === 'error_all' ? 'head_onerror' : 'head_timeout';
+    if (window.__ADSGRAM_SDK_STATE__ !== 'error' && window.__ADSGRAM_SDK_STATE__ !== 'error_all') {
+      const retry = await loadScriptOnce('https://sad.adsgram.ai/js/sad.min.js?r=1', 3500);
+      if (retry.ok && isAdsgramReady(requireTaskElement)) {
+        window.__ADSGRAM_SDK_STATE__ = 'loaded';
+        window.__ADSGRAM_SDK_SRC__ = 'cdn_retry';
+        return { ok: true, reason: 'cdn_retry', source: 'cdn_retry' };
+      }
+      if (!retry.ok) cdnReason = `cdn_${retry.reason}`;
+    }
+
+    // 3. Fallback to same-origin cached SDK proxy (/api/ads/sdk.js) if sad.adsgram.ai is blocked/throttled
+    const proxyRes = await loadScriptOnce('/api/ads/sdk.js', 5500);
+    if (proxyRes.ok) {
+      // Allow customElements microtask/registration if script just finished evaluating
+      if (!isAdsgramReady(requireTaskElement)) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      if (isAdsgramReady(requireTaskElement)) {
+        window.__ADSGRAM_SDK_STATE__ = 'loaded';
+        window.__ADSGRAM_SDK_SRC__ = 'proxy';
+        return { ok: true, reason: `proxy_after_${cdnReason}`, source: 'proxy' };
+      }
+      return { ok: false, reason: `proxy_executed_no_export (${cdnReason})`, source: 'none' };
+    }
+
+    return { ok: false, reason: `${cdnReason}, proxy_${proxyRes.reason}`, source: 'none' };
+  })();
+
+  try {
+    return await adsgramLoadInFlight;
+  } finally {
+    adsgramLoadInFlight = null;
+  }
+}
+
+if (typeof window !== 'undefined') {
+  const scheduleWarm = () => {
+    setTimeout(() => {
+      if (!isAdsgramReady(true)) {
+        void ensureAdsgramSdkLoaded(false);
+      }
+    }, 1500);
+  };
+  if (document.readyState === 'complete') scheduleWarm();
+  else window.addEventListener('load', scheduleWarm, { once: true });
 }
 
 function formatAdsgramErrMsg(raw: any, fallback: string): string {
@@ -1354,14 +1461,20 @@ export async function runAdsgramBlock(
     return null;
   }
 
-  const sdkReady = await waitForAdsgramSdk(4500);
   const isTaskBlock = /^task-\d+$/i.test(blockId);
   const isInterstitialBlock = /^int-\d+$/i.test(blockId);
+  const hasTgContext = Boolean(tgInitData || tgUser?.id || window.__TG_USER__?.tgId);
+  const sdkDiag = await ensureAdsgramSdkLoaded(isTaskBlock);
 
   if (isTaskBlock) {
-    if (!customElements?.get('adsgram-task') && !sdkReady) {
-      cancelSession('sdk_error', 'SDK <adsgram-task> не загружен (блокировщик или вне Telegram)');
-      toast('Рекламный SDK Adsgram не загружен. Отключите блокировщик рекламы или откройте игру в Telegram Mini App.', true);
+    if (!customElements?.get('adsgram-task')) {
+      cancelSession('sdk_error', `SDK <adsgram-task> не загружен (${sdkDiag.reason})`);
+      toast(
+        hasTgContext
+          ? 'Не удалось загрузить скрипт Adsgram (проверьте AdGuard/Private DNS/VPN или интернет-соединение).'
+          : 'Рекламный SDK Adsgram не загружен. Отключите блокировщик рекламы или откройте игру в Telegram Mini App.',
+        true
+      );
       return null;
     }
 
@@ -1581,9 +1694,14 @@ export async function runAdsgramBlock(
     });
   }
 
-  if (!sdkReady || typeof window.Adsgram?.init !== 'function') {
-    cancelSession('sdk_error', 'window.Adsgram.init недоступен (блокировщик или сеть)');
-    toast('Рекламный SDK Adsgram не загружен. Отключите блокировщик рекламы или откройте игру в Telegram Mini App.', true);
+  if (!sdkDiag.ok || typeof window.Adsgram?.init !== 'function') {
+    cancelSession('sdk_error', `window.Adsgram.init недоступен (${sdkDiag.reason})`);
+    toast(
+      hasTgContext
+        ? 'Не удалось загрузить скрипт Adsgram (проверьте AdGuard/Private DNS/VPN или интернет-соединение).'
+        : 'Рекламный SDK Adsgram не загружен. Отключите блокировщик рекламы или откройте игру в Telegram Mini App.',
+      true
+    );
     return null;
   }
 
