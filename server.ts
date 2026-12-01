@@ -25450,7 +25450,7 @@ app.get("/api/derbies", (req, res) => {
     bLogo: teamLogo(d.b)
   })));
 });
-async function getTeamStats(teamId, query) {
+async function getTeamStats(teamId, query, includePortrait = false) {
   const t = team(teamId);
   if (!t) return null;
   const period = String(query.period || "season").toLowerCase();
@@ -25806,7 +25806,7 @@ async function getTeamStats(teamId, query) {
     .slice(0, 15)
     .map(mapLatestFx);
   return {
-    team: pubTeam(t, req.me?.role === "admin"),
+    team: pubTeam(t, !!includePortrait),
     period,
     activeMonth,
     activeSeason,
@@ -25871,14 +25871,24 @@ async function getTeamStats(teamId, query) {
   };
 }
 app.get("/api/team/:id/stats", async (req, res) => {
-  const stats = await getTeamStats(req.params.id, req.query);
-  if (!stats) return fail(res, "\u041A\u043E\u043C\u0430\u043D\u0434\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430", 404);
-  res.json(stats);
+  try {
+    const stats = await getTeamStats(req.params.id, req.query, req.me?.role === "admin");
+    if (!stats) return fail(res, "\u041A\u043E\u043C\u0430\u043D\u0434\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430", 404);
+    res.json(stats);
+  } catch (err: any) {
+    console.error("[/api/team/:id/stats]", err);
+    return fail(res, err?.message || "\u041E\u0448\u0438\u0431\u043A\u0430 \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0438 \u0441\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0438", 500);
+  }
 });
 app.get("/api/club/stats", needClub, async (req, res) => {
-  const stats = await getTeamStats(req.tid, req.query);
-  if (!stats) return fail(res, "\u041A\u043B\u0443\u0431 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D", 404);
-  res.json(stats);
+  try {
+    const stats = await getTeamStats(req.tid, req.query, req.me?.role === "admin");
+    if (!stats) return fail(res, "\u041A\u043B\u0443\u0431 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D", 404);
+    res.json(stats);
+  } catch (err: any) {
+    console.error("[/api/club/stats]", err);
+    return fail(res, err?.message || "\u041E\u0448\u0438\u0431\u043A\u0430 \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0438 \u0441\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0438", 500);
+  }
 });
 app.get("/api/club", needClub, (req, res) => {
   const t = team(req.tid), ro = rosterOf(req.tid), sq = squadOf(req.tid);
