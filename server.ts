@@ -7741,7 +7741,9 @@ var tgChat = () => {
 };
 var __filename = fileURLToPath(import.meta.url);
 var __dirname = path3.dirname(__filename);
-var PORT = Number(process.env.PORT) || 3000;
+var PORT = (process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT)
+  ? Number(process.env.DEFAULT_APP_PORT || 3000)
+  : (Number(process.env.PORT) || 3000);
 var DATA_DIR = process.env.DATA_DIR || path3.join(__dirname, "data");
 var MDIR = path3.join(DATA_DIR, "matches");
 fs3.mkdirSync(MDIR, { recursive: true });
